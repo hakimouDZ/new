@@ -1,0 +1,94 @@
+name: Build SafeNest Parent & Child APKs
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'android/**'
+      - 'firebase-applet-config.json'
+      - '.github/workflows/build-apks.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apks:
+    name: Build Parent & Child Android APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Android SDK & Licenses
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_ROOT" > android/local.properties
+          mkdir -p "$SDK_ROOT/licenses"
+          printf "24333f8a63b6825ea9c5514f83c2829b004d1fee\n8933bad161af4178b1185d1a37fbf41ea5269c55\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "$SDK_ROOT/licenses/android-sdk-license"
+          printf "84831b9409646a918e30573bab4c9c91346d8abd\n" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+          if [ ! -d "$SDK_ROOT/platforms/android-34" ] || [ ! -d "$SDK_ROOT/build-tools/34.0.0" ]; then
+            SDKMANAGER=$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+            if [ -n "$SDKMANAGER" ]; then
+              set +o pipefail
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+            fi
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Verify Debug Keystore & Print SHA-1
+        shell: bash
+        run: |
+          CERT_INFO=$(keytool -list -v -keystore android/debug.keystore -alias androiddebugkey -storepass android)
+          echo "$CERT_INFO"
+          SHA1=$(echo "$CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}')
+          SHA256=$(echo "$CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}')
+          {
+            echo "### SafeNest Android Signing Fingerprint"
+            echo "- **Parent Package:** \`com.safenest.parent\`"
+            echo "- **Child Package:** \`com.safenest.child\`"
+            echo "- **Fixed Debug SHA-1:** \`$SHA1\`"
+            echo "- **Fixed Debug SHA-256:** \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Parent & Child Debug APKs
+        working-directory: android
+        run: gradle :parent-app:assembleDebug :child-app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Signed APK SHA-1 Fingerprints
+        shell: bash
+        run: |
+          EXPECTED="C1:BD:BC:B0:F8:AE:23:66:43:DB:D4:47:8F:1F:B7:A6:7B:CC:B3:B9"
+          for APK in android/parent-app/build/outputs/apk/debug/parent-app-debug.apk android/child-app/build/outputs/apk/debug/child-app-debug.apk; do
+            ACTUAL=$(keytool -printcert -jarfile "$APK" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}')
+            echo "$APK -> SHA1: $ACTUAL"
+            if [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "ERROR: APK $APK SHA-1 ($ACTUAL) did not match expected ($EXPECTED)"
+              exit 1
+            fi
+          done
+
+      - name: Upload SafeNest Parent APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafeNest-Parent-APK
+          path: android/parent-app/build/outputs/apk/debug/parent-app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload SafeNest Child APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafeNest-Child-APK
+          path: android/child-app/build/outputs/apk/debug/child-app-debug.apk
+          if-no-files-found: error
